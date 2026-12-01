@@ -395,6 +395,34 @@ class RedfishFirmwareTestCase(db_base.DbTestCase):
             {'node_uuid': self.node.uuid}
         )
 
+    @mock.patch.object(redfish_fw.RedfishFirmware, 'retrieve_nic_components',
+                       autospec=True)
+    @mock.patch.object(redfish_utils, 'get_manager', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test__read_firmware_components_types(self, system_mock, manager_mock,
+                                             nics_mock):
+        system_mock.return_value.bios_version = '1.0'
+        manager_mock.return_value.firmware_version = '2.0'
+        nics_mock.return_value = [
+            {'component': 'nic:NIC.1', 'current_version': '3.0'}]
+        firmware = redfish_fw.RedfishFirmware()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            components = firmware._read_firmware_components(task)
+            self.assertEqual(['bios', 'bmc', 'nic:NIC.1'],
+                             [c['component'] for c in components])
+
+            # Only what is asked for is read
+            manager_mock.reset_mock()
+            nics_mock.reset_mock()
+            components = firmware._read_firmware_components(
+                task, types=(redfish_utils.BIOS,))
+            self.assertEqual([{'component': 'bios', 'current_version': '1.0',
+                               'vendor': None, 'model': None,
+                               'serial_number': None}], components)
+            manager_mock.assert_not_called()
+            nics_mock.assert_not_called()
+
     @mock.patch.object(redfish_fw, 'LOG', autospec=True)
     @mock.patch.object(redfish_utils, 'get_system', autospec=True)
     @mock.patch.object(redfish_utils, 'get_manager', autospec=True)
@@ -3361,11 +3389,13 @@ class RedfishFirmwareVerifyTestCase(db_base.DbTestCase):
              'task_monitor': '/redfish/v1/TaskService/Tasks/JID_123'},
         ]
 
-    def _system(self, state=None):
-        system = mock.Mock(spec=['boot_progress', 'json'])
+    def _system(self, state=None, bios_version=None):
+        system = mock.Mock(spec=['boot_progress', 'json', 'bios_version',
+                                 'identity'])
         system.boot_progress = (mock.Mock(last_state=state)
                                 if state is not None else None)
         system.json = {}
+        system.bios_version = bios_version
         return system
 
     def _verify(self, seconds_ago=60, **kwargs):
@@ -3687,6 +3717,80 @@ class RedfishFirmwareVerifyTestCase(db_base.DbTestCase):
         self.assertEqual('the node reports no BootProgress', self.waiting)
 
         self._poll(self._verify(seconds_ago=601, before={'state': None}))
+        continue_mock.assert_called_once()
+
+    @mock.patch.object(manager_utils, 'node_power_action', autospec=True)
+    def test_reboot_to_apply_records_version_without_boot_progress(
+            self, power_mock, get_system_mock):
+        for state, recorded in ((None, {'version_before': '1.0'}),
+                                (sushy.BootProgressStates.OS_RUNNING, {})):
+            with self.subTest(state=state):
+                get_system_mock.return_value = self._system(
+                    state, bios_version='1.0')
+                with task_manager.acquire(self.context,
+                                          self.node.uuid) as task:
+                    self.firmware._reboot_to_apply(task, self.settings)
+
+                    verify = task.node.driver_internal_info[
+                        'redfish_fw_updates'][0]['verify']
+                    self.assertEqual(
+                        recorded,
+                        {k: v for k, v in verify.items()
+                         if k == 'version_before'})
+
+    @mock.patch.object(redfish_fw.RedfishFirmware, '_continue_updates',
+                       autospec=True)
+    @mock.patch.object(redfish_utils, 'get_task_monitor', autospec=True)
+    def test_no_boot_progress_new_version_passes(self, tm_mock,
+                                                 continue_mock,
+                                                 get_system_mock):
+        # The firmware shows applied long before the wait is over.
+        get_system_mock.return_value = self._system(bios_version='1.1')
+        tm_mock.return_value = self._task_monitor()
+        verify = self._verify(seconds_ago=60, before={'state': None},
+                              version_before='1.0')
+        self._poll(verify)
+        continue_mock.assert_called_once()
+        self.assertIsNone(self.waiting)
+        self.assertTrue(verify['boot_passed'])
+
+    @mock.patch.object(redfish_fw.RedfishFirmware, '_continue_updates',
+                       autospec=True)
+    @mock.patch.object(redfish_utils, 'get_task_monitor', autospec=True)
+    def test_no_boot_progress_same_version_waits(self, tm_mock,
+                                                 continue_mock,
+                                                 get_system_mock):
+        # The old version, or none at all, is no proof: the BMC may not
+        # have caught up yet, or the firmware was flashed again.
+        tm_mock.return_value = self._task_monitor()
+        for bios_version in ('1.0', None):
+            with self.subTest(bios_version=bios_version):
+                get_system_mock.return_value = self._system(
+                    bios_version=bios_version)
+                self._poll(self._verify(seconds_ago=60,
+                                        before={'state': None},
+                                        version_before='1.0'))
+                continue_mock.assert_not_called()
+                self.assertEqual('the node reports no BootProgress',
+                                 self.waiting)
+
+    @mock.patch.object(redfish_fw.RedfishFirmware, 'retrieve_nic_components',
+                       autospec=True)
+    @mock.patch.object(redfish_fw.RedfishFirmware, '_continue_updates',
+                       autospec=True)
+    @mock.patch.object(redfish_utils, 'get_task_monitor', autospec=True)
+    def test_no_boot_progress_new_nic_version_passes(self, tm_mock,
+                                                     continue_mock, nics_mock,
+                                                     get_system_mock):
+        get_system_mock.return_value = self._system()
+        tm_mock.return_value = self._task_monitor()
+        nics_mock.return_value = [
+            {'component': 'nic:NIC.2', 'current_version': '9.9'},
+            {'component': 'nic:NIC.1', 'current_version': '2.0'}]
+        settings = [{'component': 'nic:NIC.1', 'url': 'http://nic/v2',
+                     'task_monitor': '/redfish/v1/TaskService/Tasks/JID_1'}]
+        self._poll(self._verify(seconds_ago=60, before={'state': None},
+                                version_before='1.0'), settings=settings)
         continue_mock.assert_called_once()
 
     @mock.patch.object(redfish_fw.RedfishFirmware, '_continue_updates',
